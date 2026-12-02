@@ -46,3 +46,29 @@ test('isExcluded handles **/dir/** patterns at any depth including root', () => 
     assert.ok(!isExcluded('src/index.ts', excludes));
     assert.ok(!isExcluded('src/distance/index.ts', excludes));
 });
+
+test('**/ matches zero or more directory segments in maskToRegExp, matchesMasks, and isExcluded', () => {
+    assert.ok(maskToRegExp('**/*.ts').test('index.ts'));
+    assert.ok(maskToRegExp('src/**/*.js').test('src/index.js'));
+    assert.ok(matchesMasks('index.ts', ['**/*.ts']));
+    assert.ok(matchesMasks('src/index.js', ['src/**/*.js']));
+    assert.ok(matchesMasks('src/nested/index.js', ['src/**/*.js']));
+    assert.ok(!matchesMasks('lib/index.js', ['src/**/*.js']));
+    assert.ok(isExcluded('src/dist/a.js', ['src/**/dist/**']));
+});
+
+test('matchesMasks and isExcluded finish quickly on multi-wildcard patterns (ReDoS guard)', () => {
+    const start = Date.now();
+    assert.ok(!matchesMasks('a'.repeat(30) + 'c', ['*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b']));
+    assert.ok(!isExcluded('a/'.repeat(25) + 'y', ['**/**/**/**/**/**/**/**/**/**/x']));
+    assert.ok(Date.now() - start < 200);
+});
+
+test('? does not cross path separators and trailing /** requires a slash', () => {
+    assert.ok(!matchesMasks('a/b.ts', ['a?b.ts']));
+    assert.ok(!isExcluded('a/b.ts', ['a?b.ts']));
+    assert.ok(!maskToRegExp('a?b.ts').test('a/b.ts'));
+    assert.ok(isExcluded('dist/a.js', ['dist/**']));
+    assert.ok(isExcluded('dist/sub/a.js', ['dist/**']));
+    assert.ok(!isExcluded('dist', ['dist/**']));
+});

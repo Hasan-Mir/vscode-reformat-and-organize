@@ -12,28 +12,114 @@ export function parseMasks(input: string): string[] {
         .filter(s => s.length > 0);
 }
 
-/**
- * Convert one mask into a RegExp.
- * `*` matches within a path segment, `?` matches one character, `**` matches
- * across segments.
- */
-export function maskToRegExp(mask: string): RegExp {
-    let re = '';
+type MaskToken =
+    | { kind: 'any_dirs' }
+    | { kind: 'star_star' }
+    | { kind: 'star' }
+    | { kind: 'qmark' }
+    | { kind: 'lit'; ch: string };
+
+function tokenizeMask(mask: string): MaskToken[] {
+    const tokens: MaskToken[] = [];
     for (let i = 0; i < mask.length; i++) {
         const ch = mask[i];
         if (ch === '*') {
             if (mask[i + 1] === '*') {
-                re += '.*';
-                i++;
+                while (mask[i + 1] === '*') i++;
+                const prev = tokens[tokens.length - 1];
+                const atSegmentStart =
+                    !prev || prev.kind === 'any_dirs' || (prev.kind === 'lit' && prev.ch === '/');
+                if (atSegmentStart && mask[i + 1] === '/') {
+                    i++;
+                    if (prev?.kind !== 'any_dirs') {
+                        tokens.push({ kind: 'any_dirs' });
+                    }
+                } else if (prev?.kind !== 'star_star') {
+                    tokens.push({ kind: 'star_star' });
+                }
             } else {
-                re += '[^/]*';
+                const prev = tokens[tokens.length - 1];
+                if (prev?.kind !== 'star' && prev?.kind !== 'star_star') {
+                    tokens.push({ kind: 'star' });
+                }
             }
         } else if (ch === '?') {
-            re += '[^/]';
-        } else if ('\\.[]{}()+-^$|'.includes(ch)) {
-            re += '\\' + ch;
+            tokens.push({ kind: 'qmark' });
         } else {
-            re += ch;
+            tokens.push({ kind: 'lit', ch });
+        }
+    }
+    return tokens;
+}
+
+/** Linear-time O(|pattern| * |text|) glob matcher (immune to ReDoS). */
+function matchGlob(mask: string, text: string): boolean {
+    const tokens = tokenizeMask(mask.toLowerCase());
+    const s = text.toLowerCase();
+    const n = s.length;
+    let dp = new Uint8Array(n + 1);
+    dp[0] = 1;
+
+    for (const tok of tokens) {
+        const next = new Uint8Array(n + 1);
+        if (tok.kind === 'lit') {
+            for (let j = 0; j < n; j++) {
+                if (dp[j] && s[j] === tok.ch) next[j + 1] = 1;
+            }
+        } else if (tok.kind === 'qmark') {
+            for (let j = 0; j < n; j++) {
+                if (dp[j] && s[j] !== '/') next[j + 1] = 1;
+            }
+        } else if (tok.kind === 'star') {
+            let active = false;
+            for (let j = 0; j <= n; j++) {
+                if (dp[j]) active = true;
+                if (active) next[j] = 1;
+                if (j < n && s[j] === '/') active = false;
+            }
+        } else if (tok.kind === 'star_star') {
+            let active = false;
+            for (let j = 0; j <= n; j++) {
+                if (dp[j]) active = true;
+                if (active) next[j] = 1;
+            }
+        } else if (tok.kind === 'any_dirs') {
+            let active = false;
+            for (let j = 0; j <= n; j++) {
+                if (dp[j]) {
+                    next[j] = 1;
+                    active = true;
+                }
+                if (active && j < n && s[j] === '/') {
+                    next[j + 1] = 1;
+                }
+            }
+        }
+        dp = next;
+    }
+    return dp[n] === 1;
+}
+
+/**
+ * Convert one mask into a RegExp.
+ * `*` matches within a path segment, `?` matches one character, `**` matches
+ * across segments (matching zero or more directories when followed by `/`).
+ */
+export function maskToRegExp(mask: string): RegExp {
+    let re = '';
+    for (const tok of tokenizeMask(mask)) {
+        if (tok.kind === 'any_dirs') {
+            re += '(?:.*/)?';
+        } else if (tok.kind === 'star_star') {
+            re += '.*';
+        } else if (tok.kind === 'star') {
+            re += '[^/]*';
+        } else if (tok.kind === 'qmark') {
+            re += '[^/]';
+        } else if ('\\.[]{}()+-^$|'.includes(tok.ch)) {
+            re += '\\' + tok.ch;
+        } else {
+            re += tok.ch;
         }
     }
     return new RegExp(`^${re}$`, 'i');
@@ -47,15 +133,10 @@ export function maskToRegExp(mask: string): RegExp {
 export function matchesMasks(relPath: string, masks: string[]): boolean {
     if (masks.length === 0) return true;
     const base = relPath.split('/').pop() ?? relPath;
-    return masks.some(m => maskToRegExp(m).test(m.includes('/') ? relPath : base));
+    return masks.some(m => matchGlob(m, m.includes('/') ? relPath : base));
 }
 
 /** Is `relPath` excluded by one of the exclude glob patterns? */
 export function isExcluded(relPath: string, patterns: string[]): boolean {
-    return patterns.some(p => {
-        const re = maskToRegExp(p);
-        // Test both with and without a leading slash so "**" + "/dir/" + "**"
-        // patterns also match paths starting with "dir/" at the repo root.
-        return re.test(relPath) || re.test('/' + relPath);
-    });
+    return patterns.some(p => matchGlob(p, relPath));
 }

@@ -44,46 +44,50 @@
             }
         ],
         "menus": {
+            "commandPalette": [
+                {
+                    "command": "reformatAndOrganize.reformatCodeFromTab",
+                    "when": "false"
+                },
+                {
+                    "command": "reformatAndOrganize.organizeImportsFromTab",
+                    "when": "false"
+                }
+            ],
             "explorer/context": [
                 {
                     "command": "reformatAndOrganize.reformatCode",
+                    "when": "resourceScheme == file",
                     "group": "7_modification@100"
                 },
                 {
                     "command": "reformatAndOrganize.organizeImports",
+                    "when": "resourceScheme == file",
                     "group": "7_modification@101"
                 }
             ],
             "editor/context": [
                 {
                     "command": "reformatAndOrganize.reformatCode",
+                    "when": "resourceScheme == file",
                     "group": "1_modification@100"
                 },
                 {
                     "command": "reformatAndOrganize.organizeImports",
+                    "when": "resourceScheme == file",
                     "group": "1_modification@101"
                 }
             ],
             "editor/title/context": [
                 {
                     "command": "reformatAndOrganize.reformatCodeFromTab",
+                    "when": "resourceScheme == file",
                     "group": "1_modification@100"
                 },
                 {
                     "command": "reformatAndOrganize.organizeImportsFromTab",
+                    "when": "resourceScheme == file",
                     "group": "1_modification@101"
-                }
-            ],
-            "view/item/context": [
-                {
-                    "command": "reformatAndOrganize.reformatCode",
-                    "when": "view == workbench.explorer.openEditorsView",
-                    "group": "7_modification@100"
-                },
-                {
-                    "command": "reformatAndOrganize.organizeImports",
-                    "when": "view == workbench.explorer.openEditorsView",
-                    "group": "7_modification@101"
                 }
             ]
         },
@@ -120,7 +124,7 @@
                 "reformatAndOrganize.organizeImportsDuringFormat": {
                     "type": "boolean",
                     "default": false,
-                    "markdownDescription": "Default state of the **Optimize imports** checkbox in the *Format Files Here* dialog (like WebStorm's Reformat Code dialog). The two commands stay separate; this only lets formatting *optionally* organize imports too."
+                    "markdownDescription": "Default state of the **Optimize imports** checkbox in the *Reformat Code* dialog (like WebStorm's Reformat Code dialog). The two commands stay separate; this only lets formatting *optionally* organize imports too."
                 },
                 "reformatAndOrganize.saveAfterEdit": {
                     "type": "boolean",
@@ -147,7 +151,7 @@
         "build": "tsc -p ./",
         "package": "npm run build && vsce package",
         "checktype": "tsc --noEmit",
-        "test": "tsc -p ./ && node --test \"out/test/**/*.test.js\""
+        "test": "tsc -p ./ && node --test out/test"
     },
     "devDependencies": {
         "@types/node": "^24.x",

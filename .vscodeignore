@@ -1,0 +1,10 @@
+.vscode/**
+.vscode-test/**
+.idea/**
+src/**
+out/test/**
+**/*.map
+**/*.ts
+.gitignore
+.prettierrc
+tsconfig.json

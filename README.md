@@ -10,29 +10,28 @@ Process a file, folder, editor tab, or any multi-selection in the background—w
 - ⚡ Run **Organize Imports** immediately for a single file
 - 📂 Process folders and Explorer multi-selections
 - 🗂️ Right-click **editor tabs** (single or multi-selected) and process them directly
-- 🗃️ Multi-select files in the **Open Editors** view and process them
 - 🌿 Filter files using **Only changed files**
 - 📌 Filter files using **Only staged files**
 - 🌿 Filter files using **Only non-staged files**
 - 📖 Filter files using **Only open files**
 - 🔗 Optionally organize imports while running **Reformat Code**
 - 🎯 Filter the scope with WebStorm-style file masks
-- 🖥️ Process files quietly in the background without opening editor tabs
+- 🖥️ Process files quietly in the background without opening editor tabs (JS/TS files may briefly open in a background preview tab if `tsserver` needs an active editor to provide Organize Imports actions)
 
-## 🖥️ Editor Tabs & Open Editors
+## 🖥️ Editor Tabs
 
-Both commands are available when you right-click a tab in the tab bar, and in the context menu of the **Open Editors** view:
+Both commands are available when you right-click a tab in the tab bar:
 
 - **📐 Reformat Code…**
 - **🧹 Organize Imports…**
 
 Select one or more tabs (Ctrl/Cmd+click), right-click and pick a command—the selected files are processed directly, no need to find them in the Explorer.
 
-> Tip: for many tabs at once, multi-select files in the **Open Editors** view (bottom of the Explorer sidebar) or use the *Only open files* scope filter instead.
+> Tip: to process many open tabs at once, use the *Only open files* scope filter instead.
 
 ## 🔍 Scope Filters
 
-Both **Reformat Code** and **Organize Imports** support scope filtering when processing folders or Explorer multi-selections.
+When `showDialog` is enabled, **Reformat Code** displays the scope filters for any target (single files, folders, editor tabs, or multi-selections), and **Organize Imports** displays them for folders and any multi-selection (Explorer or editor tabs).
 
 ### 🌿 Only changed files
 
@@ -83,7 +82,7 @@ Supported patterns:
 
 ## 🧹 Reformat Code
 
-Right-click a file, folder, editor tab, or any selection (Explorer / Open Editors / tab bar) and choose **Reformat Code…**.
+Right-click a file, folder, editor tab, or any selection (Explorer / tab bar) and choose **Reformat Code…**.
 
 You can optionally:
 
@@ -96,7 +95,7 @@ You can optionally:
 
 ## 📦 Organize Imports
 
-Right-click a file, folder, editor tab, or any selection (Explorer / Open Editors / tab bar) and choose **Organize Imports…**.
+Right-click a file, folder, editor tab, or any selection (Explorer / tab bar) and choose **Organize Imports…**.
 
 - A single selected file is processed immediately.
 - Folders and multi-selections display the scope filters.

@@ -1,4 +1,5 @@
 import * as cp from 'node:child_process';
+import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { parseNonStagedPorcelainZ, parsePorcelainZ, parseStagedPorcelainZ } from './core/git';
@@ -23,7 +24,12 @@ export function activate(context: vscode.ExtensionContext): void {
     context.subscriptions.push(
         // One shared output channel for the whole session (creating a new
         // channel on every failing run leaked channels that were never disposed).
-        { dispose: () => void getSessionChannel().dispose() },
+        {
+            dispose: () => {
+                sessionChannel?.dispose();
+                sessionChannel = undefined;
+            },
+        },
         vscode.commands.registerCommand(
             'reformatAndOrganize.reformatCode',
             (uri?: unknown, uris?: unknown) =>
@@ -65,10 +71,11 @@ async function getMultiSelectedEditorTabUris(anchor: vscode.Uri): Promise<vscode
         return [];
     }
 
-    const previousClipboard = await vscode.env.clipboard.readText();
+    let previousClipboard: string | undefined;
     const sentinel = `__reformat_and_organize_${Date.now()}_${Math.random()}__`;
 
     try {
+        previousClipboard = await vscode.env.clipboard.readText();
         await vscode.env.clipboard.writeText(sentinel);
         await vscode.commands.executeCommand('copyFilePath', anchor);
 
@@ -101,10 +108,12 @@ async function getMultiSelectedEditorTabUris(anchor: vscode.Uri): Promise<vscode
     } catch {
         return [];
     } finally {
-        try {
-            await vscode.env.clipboard.writeText(previousClipboard);
-        } catch {
-            // Clipboard restoration is best-effort.
+        if (previousClipboard !== undefined) {
+            try {
+                await vscode.env.clipboard.writeText(previousClipboard);
+            } catch {
+                // Clipboard restoration is best-effort.
+            }
         }
     }
 }
@@ -134,6 +143,7 @@ async function runEntryInner(
 ): Promise<void> {
     const cfg = vscode.workspace.getConfiguration('reformatAndOrganize');
 
+    const hasExplicitArgs = uri !== undefined || uris !== undefined;
     const explicitMulti = extractUris(uris);
     const singleOrList = extractUris(uri);
     let targets: vscode.Uri[] = [];
@@ -151,14 +161,29 @@ async function runEntryInner(
         }
     }
 
+    if (targets.length === 0 && hasExplicitArgs) {
+        void vscode.window.showWarningMessage(
+            'Reformat & Organize only supports local files and folders.'
+        );
+        return;
+    }
+
     if (targets.length === 0 && vscode.window.activeTextEditor) {
-        targets = [vscode.window.activeTextEditor.document.uri];
+        const activeUri = vscode.window.activeTextEditor.document.uri;
+        if (activeUri.scheme === 'file') {
+            targets = [activeUri];
+        } else {
+            void vscode.window.showWarningMessage(
+                'Reformat & Organize only supports saved local files and folders.'
+            );
+            return;
+        }
     }
     if (targets.length === 0) {
-        const folders = vscode.workspace.workspaceFolders;
+        const folders = vscode.workspace.workspaceFolders?.filter(f => f.uri.scheme === 'file');
         if (!folders || folders.length === 0) {
             void vscode.window.showWarningMessage(
-                'Open a folder or right-click a file/folder in the Explorer first.'
+                'Open a local folder or right-click a file/folder in the Explorer first.'
             );
             return;
         }
@@ -219,13 +244,13 @@ async function runEntryInner(
         cfg.get<boolean>('saveAfterEdit', true),
         scopeName,
         getSessionChannel(),
-        cfg.get<number>('organizeImportsTimeout', 10000)
+        cfg.get<number>('organizeImportsTimeout', 0)
     );
 }
 
 /**
  * WebStorm-like scope dialog:
- *  step 1 — checkboxes (Optimize imports / Only changed files / Only staged files / Only open files);
+ *  step 1 — checkboxes (Optimize imports / Only changed files / Only staged files / Only non-staged files / Only open files);
  *  step 2 — file mask input, like WebStorm's "Filters" scope.
  */
 async function showScopeDialog(
@@ -317,9 +342,9 @@ async function collectFiles(
                 new vscode.RelativePattern(target, '**/*'),
                 excludeGlob ?? null
             );
-            for (const f of found) byPath.set(f.fsPath, f);
+            for (const f of found) byPath.set(normalizeFsPath(f.fsPath), f);
         } else {
-            byPath.set(target.fsPath, target);
+            byPath.set(normalizeFsPath(target.fsPath), target);
         }
     }
 
@@ -328,19 +353,26 @@ async function collectFiles(
         return matchesMasks(rel, masks) && !isExcluded(rel, excludes);
     });
 
-    if (changedOnly) {
-        const changed = await gitChangedFiles(targets);
-        files = files.filter(f => changed.has(normalizeFsPath(f.fsPath)));
-    }
+    if (changedOnly || stagedOnly || nonStagedOnly) {
+        const realPaths = await Promise.all(files.map(f => normalizeRealFsPath(f.fsPath)));
+        let indexed = files.map((f, i) => ({ f, realPath: realPaths[i] }));
 
-    if (stagedOnly) {
-        const staged = await gitStagedFiles(targets);
-        files = files.filter(f => staged.has(normalizeFsPath(f.fsPath)));
-    }
+        if (changedOnly) {
+            const changed = await gitChangedFiles(targets);
+            indexed = indexed.filter(x => changed.has(x.realPath));
+        }
 
-    if (nonStagedOnly) {
-        const nonStaged = await gitNonStagedFiles(targets);
-        files = files.filter(f => nonStaged.has(normalizeFsPath(f.fsPath)));
+        if (stagedOnly) {
+            const staged = await gitStagedFiles(targets);
+            indexed = indexed.filter(x => staged.has(x.realPath));
+        }
+
+        if (nonStagedOnly) {
+            const nonStaged = await gitNonStagedFiles(targets);
+            indexed = indexed.filter(x => nonStaged.has(x.realPath));
+        }
+
+        files = indexed.map(x => x.f);
     }
 
     if (openOnly) {
@@ -393,91 +425,85 @@ function normalizeFsPath(p: string): string {
     return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
-/** Absolute paths of all git-changed files in the repos of the given targets. */
-async function gitChangedFiles(targets: vscode.Uri[]): Promise<Set<string>> {
-    const roots = new Set<string>();
-    for (const t of targets) {
-        const folder =
-            vscode.workspace.getWorkspaceFolder(t) ?? vscode.workspace.workspaceFolders?.[0];
-        if (folder) roots.add(folder.uri.fsPath);
+async function normalizeRealFsPath(p: string): Promise<string> {
+    try {
+        return normalizeFsPath(await fs.realpath(p));
+    } catch {
+        return normalizeFsPath(p);
     }
+}
 
-    const changed = new Set<string>();
-    for (const root of roots) {
-        const output = await new Promise<string>(resolve => {
-            cp.execFile(
-                'git',
-                ['-C', root, 'status', '--porcelain=v1', '-z'],
-                { maxBuffer: 64 * 1024 * 1024 },
-                (error, stdout) => resolve(error ? '' : stdout)
+function execGit(args: string[]): Promise<string | undefined> {
+    return new Promise<string | undefined>(resolve => {
+        cp.execFile('git', args, { maxBuffer: 64 * 1024 * 1024 }, (error, stdout) =>
+            resolve(error ? undefined : stdout)
+        );
+    });
+}
+
+async function resolveGitRoots(targets: vscode.Uri[]): Promise<string[]> {
+    const candidateDirs = new Set<string>();
+    for (const t of targets) {
+        try {
+            const stat = await vscode.workspace.fs.stat(t);
+            candidateDirs.add(
+                stat.type & vscode.FileType.Directory ? t.fsPath : path.dirname(t.fsPath)
             );
-        });
-        for (const rel of parsePorcelainZ(output)) {
-            changed.add(normalizeFsPath(path.join(root, rel)));
+        } catch {
+            candidateDirs.add(path.dirname(t.fsPath));
         }
     }
-    return changed;
+
+    const roots = new Map<string, string>();
+    for (const dir of candidateDirs) {
+        const topLevel = await execGit(['-C', dir, 'rev-parse', '--show-toplevel']);
+        if (topLevel) {
+            const trimmed = topLevel.trim();
+            if (trimmed) {
+                roots.set(normalizeFsPath(trimmed), trimmed);
+            }
+        }
+    }
+    return [...roots.values()];
+}
+
+async function collectGitFiles(
+    targets: vscode.Uri[],
+    parser: (output: string) => string[],
+    includeUntracked: boolean
+): Promise<Set<string>> {
+    const roots = await resolveGitRoots(targets);
+    const statusArgs = [
+        'status',
+        '--porcelain=v1',
+        '-z',
+        includeUntracked ? '-uall' : '-uno',
+    ];
+    const matched = new Set<string>();
+    for (const root of roots) {
+        const realRoot = await normalizeRealFsPath(root);
+        const output = await execGit(['-C', root, ...statusArgs]);
+        if (!output) continue;
+        for (const rel of parser(output)) {
+            matched.add(normalizeFsPath(path.join(realRoot, rel)));
+        }
+    }
+    return matched;
+}
+
+/** Absolute paths of all git-changed files in the repos of the given targets. */
+function gitChangedFiles(targets: vscode.Uri[]): Promise<Set<string>> {
+    return collectGitFiles(targets, parsePorcelainZ, true);
 }
 
 /** Absolute paths of all git-staged files in the repos of the given targets. */
-async function gitStagedFiles(targets: vscode.Uri[]): Promise<Set<string>> {
-    const roots = new Set<string>();
-    for (const t of targets) {
-        const folder =
-            vscode.workspace.getWorkspaceFolder(t) ?? vscode.workspace.workspaceFolders?.[0];
-        if (folder) {
-            roots.add(folder.uri.fsPath);
-        }
-    }
-
-    const staged = new Set<string>();
-    for (const root of roots) {
-        const output = await new Promise<string>(resolve => {
-            cp.execFile(
-                'git',
-                ['-C', root, 'status', '--porcelain=v1', '-z'],
-                { maxBuffer: 64 * 1024 * 1024 },
-                (error, stdout) => resolve(error ? '' : stdout)
-            );
-        });
-        for (const rel of parseStagedPorcelainZ(output)) {
-            staged.add(normalizeFsPath(path.join(root, rel)));
-        }
-    }
-    return staged;
+function gitStagedFiles(targets: vscode.Uri[]): Promise<Set<string>> {
+    return collectGitFiles(targets, parseStagedPorcelainZ, false);
 }
 
 /** Absolute paths of all files with non-staged Git changes in the repos of the given targets. */
-async function gitNonStagedFiles(targets: vscode.Uri[]): Promise<Set<string>> {
-    const roots = new Set<string>();
-
-    for (const t of targets) {
-        const folder =
-            vscode.workspace.getWorkspaceFolder(t) ?? vscode.workspace.workspaceFolders?.[0];
-
-        if (folder) {
-            roots.add(folder.uri.fsPath);
-        }
-    }
-
-    const nonStaged = new Set<string>();
-
-    for (const root of roots) {
-        const output = await new Promise<string>(resolve => {
-            cp.execFile(
-                'git',
-                ['-C', root, 'status', '--porcelain=v1', '-z'],
-                { maxBuffer: 64 * 1024 * 1024 },
-                (error, stdout) => resolve(error ? '' : stdout)
-            );
-        });
-
-        for (const rel of parseNonStagedPorcelainZ(output)) {
-            nonStaged.add(normalizeFsPath(path.join(root, rel)));
-        }
-    }
-
-    return nonStaged;
+function gitNonStagedFiles(targets: vscode.Uri[]): Promise<Set<string>> {
+    return collectGitFiles(targets, parseNonStagedPorcelainZ, true);
 }
 
 function extractUri(item: unknown): vscode.Uri | undefined {
@@ -603,6 +629,7 @@ async function processFiles(
         .join(' + ');
     const errors: string[] = [];
     let processed = 0;
+    let cancelled = false;
 
     await vscode.window.withProgress(
         {
@@ -612,19 +639,54 @@ async function processFiles(
         },
         async (progress, token) => {
             for (const file of files) {
-                if (token.isCancellationRequested) break;
+                if (token.isCancellationRequested) {
+                    cancelled = true;
+                    break;
+                }
                 const rel = vscode.workspace.asRelativePath(file, false);
                 progress.report({ message: rel, increment: 100 / files.length });
                 try {
                     // openTextDocument loads the file in the BACKGROUND — no editor
                     // tab is opened and nothing flashes on screen.
                     const doc = await vscode.workspace.openTextDocument(file);
-                    if (job.organize && !token.isCancellationRequested) {
-                        await organizeImports(doc, organizeTimeoutMs, token);
+                    if (token.isCancellationRequested) {
+                        cancelled = true;
+                        break;
                     }
-                    if (job.format) await formatDocument(doc);
-                    if (saveAfterEdit && doc.isDirty) await doc.save();
-                    processed++;
+                    let completed = true;
+                    let cleanupPreviewTab: (() => Promise<void>) | undefined;
+                    try {
+                        if (job.organize) {
+                            cleanupPreviewTab = await organizeImports(
+                                doc,
+                                organizeTimeoutMs,
+                                token
+                            );
+                            if (token.isCancellationRequested) {
+                                completed = false;
+                            }
+                        }
+                        if (job.format && !token.isCancellationRequested) {
+                            await formatDocument(doc);
+                        } else if (job.format) {
+                            completed = false;
+                        }
+                        if (saveAfterEdit && doc.isDirty) {
+                            const saved = await doc.save();
+                            if (!saved) {
+                                throw new Error('Failed to save document.');
+                            }
+                        }
+                    } finally {
+                        await cleanupPreviewTab?.();
+                    }
+                    if (completed) {
+                        processed++;
+                    }
+                    if (token.isCancellationRequested) {
+                        cancelled = true;
+                        break;
+                    }
                 } catch (e) {
                     errors.push(`${rel}: ${e instanceof Error ? e.message : String(e)}`);
                 }
@@ -632,15 +694,16 @@ async function processFiles(
         }
     );
 
+    const status = cancelled ? 'Cancelled' : 'Done';
     if (errors.length > 0) {
         for (const err of errors) channel.appendLine(err);
         channel.show(true);
         void vscode.window.showWarningMessage(
-            `Done: ${processed}/${files.length} files processed, ${errors.length} failed (see Output panel).`
+            `${status}: ${processed}/${files.length} files processed, ${errors.length} failed (see Output panel).`
         );
     } else {
         void vscode.window.showInformationMessage(
-            `Done: ${processed}/${files.length} files processed.`
+            `${status}: ${processed}/${files.length} files processed.`
         );
     }
 }
@@ -650,8 +713,8 @@ async function organizeImports(
     doc: vscode.TextDocument,
     organizeTimeoutMs: number,
     token: vscode.CancellationToken
-): Promise<void> {
-    await withLanguageServerRetries(doc, organizeTimeoutMs, token, async () =>
+): Promise<(() => Promise<void>) | undefined> {
+    return withLanguageServerRetries(doc, organizeTimeoutMs, token, async () =>
         (await runSourceAction(doc, 'source.organizeImports')) === 'applied' ? 'applied' : 'retry'
     );
 }
@@ -679,7 +742,7 @@ async function withLanguageServerRetries(
     timeoutMs: number,
     token: vscode.CancellationToken,
     attempt: () => Promise<'applied' | 'done' | 'retry'>
-): Promise<void> {
+): Promise<(() => Promise<void>) | undefined> {
     const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY;
     // A couple of invisible attempts first; then surface the document if the
     // server still hasn't produced anything usable.
@@ -689,7 +752,9 @@ async function withLanguageServerRetries(
         while (!token?.isCancellationRequested && Date.now() < deadline) {
             const outcome = await attempt();
             if (outcome !== 'retry') return;
-            await delay(400);
+            if (!token?.isCancellationRequested && Date.now() < deadline) {
+                await delay(400);
+            }
         }
     };
 
@@ -701,31 +766,67 @@ async function withLanguageServerRetries(
     ) {
         attempts++;
         const outcome = await attempt();
-        if (outcome !== 'retry') return;
-        await delay(400);
+        if (outcome !== 'retry') return undefined;
+        if (
+            attempts < maxInvisibleAttempts &&
+            !token?.isCancellationRequested &&
+            Date.now() < deadline
+        ) {
+            await delay(400);
+        }
     }
 
     if (
         token?.isCancellationRequested ||
         !RETRYABLE_LANGUAGE_IDS.has(doc.languageId) ||
-        isDocumentVisible(doc) ||
         Date.now() >= deadline
     ) {
-        return;
+        return undefined;
+    }
+
+    if (isDocumentVisible(doc)) {
+        await delay(400);
+        await runUntilDeadline();
+        return undefined;
     }
 
     // Surface briefly so the language server treats the document like a real
     // editing session, then keep retrying until the deadline.
-    try {
-        await vscode.window.showTextDocument(doc, {
-            preview: true,
-            preserveFocus: true,
-            viewColumn: vscode.ViewColumn.Beside,
-        });
-        await runUntilDeadline();
-    } finally {
-        await closeCleanPreviewTab(doc);
+    let openedEditor: vscode.TextEditor | undefined;
+    const preExistingCountByColumn = new Map<vscode.ViewColumn, number>();
+    const targetUri = doc.uri.toString();
+    for (const group of vscode.window.tabGroups.all) {
+        let count = 0;
+        for (const tab of group.tabs) {
+            if (
+                tab.input instanceof vscode.TabInputText &&
+                tab.input.uri.toString() === targetUri
+            ) {
+                count++;
+            }
+        }
+        if (count > 0) {
+            preExistingCountByColumn.set(group.viewColumn, count);
+        }
     }
+
+    openedEditor = await vscode.window.showTextDocument(doc, {
+        preview: true,
+        preserveFocus: true,
+        viewColumn: vscode.ViewColumn.Beside,
+    });
+    const openedColumn = openedEditor.viewColumn;
+    const preExistingCount =
+        openedColumn !== undefined ? (preExistingCountByColumn.get(openedColumn) ?? 0) : 0;
+    const cleanup = () => closeCleanOpenedTab(doc, openedColumn, preExistingCount);
+
+    try {
+        await runUntilDeadline();
+    } catch (e) {
+        await cleanup();
+        throw e;
+    }
+    return cleanup;
 }
 
 function isDocumentVisible(doc: vscode.TextDocument): boolean {
@@ -734,24 +835,38 @@ function isDocumentVisible(doc: vscode.TextDocument): boolean {
     );
 }
 
-/** Close the preview tab showing `doc`, but only when it has no unsaved edits. */
-async function closeCleanPreviewTab(doc: vscode.TextDocument): Promise<void> {
+/** Close only the tab opened by this extension for `doc`, when clean. */
+async function closeCleanOpenedTab(
+    doc: vscode.TextDocument,
+    viewColumn: vscode.ViewColumn | undefined,
+    preExistingCount: number
+): Promise<void> {
+    if (doc.isDirty || viewColumn === undefined) {
+        return;
+    }
     try {
-        for (const group of vscode.window.tabGroups.all) {
-            for (const tab of group.tabs) {
-                const input = tab.input;
-                if (
-                    input instanceof vscode.TabInputText &&
-                    input.uri.toString() === doc.uri.toString() &&
-                    !doc.isDirty
-                ) {
-                    await vscode.window.tabGroups.close(tab);
-                    return;
-                }
-            }
+        const targetGroup = vscode.window.tabGroups.all.find(g => g.viewColumn === viewColumn);
+        if (!targetGroup) {
+            return;
+        }
+        const targetUri = doc.uri.toString();
+        const matchingTabs = targetGroup.tabs.filter(
+            tab =>
+                tab.input instanceof vscode.TabInputText &&
+                tab.input.uri.toString() === targetUri
+        );
+        if (matchingTabs.length <= preExistingCount) {
+            return;
+        }
+        // Editing promotes a preview tab out of preview mode; prefer a preview
+        // tab if present, otherwise close the newly added tab in this column.
+        const tabToClose =
+            matchingTabs.find(tab => tab.isPreview) ?? matchingTabs[matchingTabs.length - 1];
+        if (tabToClose) {
+            await vscode.window.tabGroups.close(tabToClose);
         }
     } catch {
-        // Closing is best-effort; a leftover preview tab is harmless.
+        // Closing is best-effort; a leftover tab is harmless.
     }
 }
 
@@ -762,20 +877,31 @@ async function runSourceAction(
 ): Promise<'applied' | 'none'> {
     const lastLine = doc.lineAt(Math.max(0, doc.lineCount - 1));
     const fullRange = new vscode.Range(new vscode.Position(0, 0), lastLine.range.end);
-    const actions = await vscode.commands.executeCommand<vscode.CodeAction[]>(
-        'vscode.executeCodeActionProvider',
-        doc.uri,
-        fullRange,
-        kind
-    );
-    const action = (actions ?? []).find(a => a && !a.disabled);
+    const actions = await vscode.commands.executeCommand<
+        Array<vscode.CodeAction | vscode.Command> | undefined
+    >('vscode.executeCodeActionProvider', doc.uri, fullRange, kind, 10);
+    const action = (actions ?? []).find(a => {
+        if (!a) return false;
+        if ('disabled' in a && a.disabled) return false;
+        if (typeof a.command === 'string') return true;
+        return Boolean(('edit' in a && a.edit) || a.command);
+    });
     if (!action) return 'none'; // language has no such source action — not an error
     await applyCodeAction(action);
     return 'applied';
 }
 
-async function applyCodeAction(action: vscode.CodeAction): Promise<void> {
-    if (action.edit) await vscode.workspace.applyEdit(action.edit);
+async function applyCodeAction(action: vscode.CodeAction | vscode.Command): Promise<void> {
+    if (typeof action.command === 'string') {
+        await vscode.commands.executeCommand(action.command, ...(action.arguments ?? []));
+        return;
+    }
+    if (action.edit) {
+        const applied = await vscode.workspace.applyEdit(action.edit);
+        if (!applied) {
+            throw new Error('Failed to apply code action edits.');
+        }
+    }
     if (action.command) {
         await vscode.commands.executeCommand(
             action.command.command,
@@ -786,7 +912,7 @@ async function applyCodeAction(action: vscode.CodeAction): Promise<void> {
 
 /** Format a document in the background using its registered formatter. */
 async function formatDocument(doc: vscode.TextDocument): Promise<void> {
-    const editorCfg = vscode.workspace.getConfiguration('editor', doc.uri);
+    const editorCfg = vscode.workspace.getConfiguration('editor', doc);
     const edits = await vscode.commands.executeCommand<vscode.TextEdit[] | undefined>(
         'vscode.executeFormatDocumentProvider',
         doc.uri,
@@ -798,6 +924,9 @@ async function formatDocument(doc: vscode.TextDocument): Promise<void> {
     if (edits && edits.length > 0) {
         const we = new vscode.WorkspaceEdit();
         we.set(doc.uri, edits);
-        await vscode.workspace.applyEdit(we);
+        const applied = await vscode.workspace.applyEdit(we);
+        if (!applied) {
+            throw new Error('Failed to apply formatting edits.');
+        }
     }
 }

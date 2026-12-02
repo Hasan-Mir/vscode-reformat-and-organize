@@ -75,6 +75,7 @@ test('parseNonStagedPorcelainZ: includes files with both staged and unstaged cha
             'MM staged-and-unstaged.ts',
             'AM added-and-modified.ts',
             'RM renamed-and-modified.ts',
+            'old-renamed.ts',
             'M  staged-only.ts',
             'A  staged-add.ts',
         ].join(NUL) + NUL;
@@ -121,4 +122,50 @@ test('parseNonStagedPorcelainZ: empty output means no non-staged files', () => {
 test('parseNonStagedPorcelainZ: paths with spaces survive -z parsing', () => {
     const out = [' M src/my file.ts'].join(NUL) + NUL;
     assert.deepEqual(parseNonStagedPorcelainZ(out), ['src/my file.ts']);
+});
+
+test('unmerged conflict codes are excluded from staged and handled consistently across changed/non-staged', () => {
+    const out =
+        [
+            'AA both-added.ts',
+            'AU added-by-us.ts',
+            'UU both-modified.ts',
+            'UD deleted-by-them.ts',
+            'DU deleted-by-us.ts',
+            'DD both-deleted.ts',
+            'T  staged-typechange.ts',
+        ].join(NUL) + NUL;
+
+    assert.deepEqual(parseStagedPorcelainZ(out), ['staged-typechange.ts']);
+    assert.deepEqual(parsePorcelainZ(out), [
+        'both-added.ts',
+        'added-by-us.ts',
+        'both-modified.ts',
+        'deleted-by-them.ts',
+        'deleted-by-us.ts',
+        'staged-typechange.ts',
+    ]);
+    assert.deepEqual(parseNonStagedPorcelainZ(out), [
+        'both-added.ts',
+        'added-by-us.ts',
+        'both-modified.ts',
+        'deleted-by-them.ts',
+        'deleted-by-us.ts',
+    ]);
+});
+
+test('ignored entries (!!) are skipped while unstaged typechanges and intent-to-add are included', () => {
+    const out =
+        ['!! ignored.ts', ' T worktree-typechange.ts', ' A intent-to-add.ts'].join(NUL) + NUL;
+
+    assert.deepEqual(parseStagedPorcelainZ(out), []);
+    assert.deepEqual(parsePorcelainZ(out), ['worktree-typechange.ts', 'intent-to-add.ts']);
+    assert.deepEqual(parseNonStagedPorcelainZ(out), ['worktree-typechange.ts', 'intent-to-add.ts']);
+});
+
+test('truncated rename record does not throw', () => {
+    const out = 'R  new-only.ts' + NUL;
+    assert.deepEqual(parsePorcelainZ(out), ['new-only.ts']);
+    assert.deepEqual(parseStagedPorcelainZ(out), ['new-only.ts']);
+    assert.deepEqual(parseNonStagedPorcelainZ(out), []);
 });
