@@ -6,7 +6,8 @@ Process a file, folder, editor tab, or any multi-selection in the background—w
 
 ## ✨ Features
 
-- 🧹 Separate **Reformat Code…** and **Organize Imports…** commands
+- 🧹 Separate **Reformat Code…**, **Organize Imports…**, and combined **Reformat & Organize…** commands
+- ⚡ Direct one-shot commands (skipping the checkbox dialog) for **Open Files**, **Changed Files (Git)**, **Staged Files (Git)**, **Non-Staged Files (Git)**, and **Selected Tabs**
 - ⚡ Run **Organize Imports** immediately for a single file
 - 📂 Process folders and Explorer multi-selections
 - 🗂️ Right-click **editor tabs** (single or multi-selected) and process them directly
@@ -20,10 +21,11 @@ Process a file, folder, editor tab, or any multi-selection in the background—w
 
 ## 🖥️ Editor Tabs
 
-Both commands are available when you right-click a tab in the tab bar:
+All three context commands are available when you right-click a tab in the tab bar:
 
 - **📐 Reformat Code…**
 - **🧹 Organize Imports…**
+- **✨ Reformat & Organize…**
 
 Select one or more tabs (Ctrl/Cmd+click), right-click and pick a command—the selected files are processed directly, no need to find them in the Explorer.
 
@@ -101,6 +103,18 @@ Right-click a file, folder, editor tab, or any selection (Explorer / tab bar) an
 - Folders and multi-selections display the scope filters.
 - Languages without an Organize Imports provider are skipped without stopping the remaining operation.
 
+## ⚡ Direct One-Shot Commands
+
+Run **Reformat**, **Organize Imports**, or **Reformat & Organize** directly from the Command Palette (or keybindings) without the intermediate checkbox dialog:
+
+- **Open Files**: `Reformat Open Files`, `Organize Imports: Open Files`, `Reformat & Organize: Open Files`
+- **Changed Files (Git)**: `Reformat Changed Files (Git)`, `Organize Imports: Changed Files (Git)`, `Reformat & Organize: Changed Files (Git)`
+- **Staged Files (Git)**: `Reformat Staged Files (Git)`, `Organize Imports: Staged Files (Git)`, `Reformat & Organize: Staged Files (Git)`
+- **Non-Staged Files (Git)**: `Reformat Non-Staged Files (Git)`, `Organize Imports: Non-Staged Files (Git)`, `Reformat & Organize: Non-Staged Files (Git)`
+- **Selected Tabs**: `Reformat Selected Tabs`, `Organize Imports: Selected Tabs`, `Reformat & Organize: Selected Tabs`
+
+By default, direct commands still prompt for the **File mask(s)** input box (`reformatAndOrganize.showMaskPrompt: true`). Set `reformatAndOrganize.showMaskPrompt` to `false` to run immediately using your configured `reformatAndOrganize.include` masks without any prompt.
+
 ## ⚙️ Requirements
 
 - **VS Code 1.85.0 or newer** — the extension only relies on long-stable APIs (`window.tabGroups` requires VS Code 1.67+), so it works on the current release as well as many older versions.
@@ -114,6 +128,7 @@ All settings live under the `reformatAndOrganize.` prefix:
 | `include` | string | `*.ts, *.tsx, *.js, *.jsx, *.mjs, *.cjs, *.vue, *.json, *.jsonc, *.css, *.scss, *.less, *.html` | Default file mask(s) used by the scope dialog (comma-separated, WebStorm style). Supports `*`, `?` and `**`. |
 | `exclude` | array | `**/node_modules/**`, `**/.git/**`, `**/dist/**`, `**/out/**`, `**/build/**`, `**/coverage/**`, `**/.next/**`, `**/*.min.*` | Glob patterns that are always skipped, even when a folder is right-clicked directly. |
 | `showDialog` | boolean | `true` | Show the WebStorm-like scope dialog (options + file mask) before running. |
+| `showMaskPrompt` | boolean | `true` | Prompt for file mask(s) before running. Applies to both the scope dialog and direct one-shot commands; disable to use `reformatAndOrganize.include` immediately. |
 | `organizeImportsDuringFormat` | boolean | `false` | Default state of the **Optimize imports** checkbox in the dialog. |
 | `saveAfterEdit` | boolean | `true` | Save each file after it has been processed in the background. When disabled, changed files are left dirty so you can review them. |
 | `organizeImportsTimeout` | number | `0` | Maximum time in **milliseconds** to wait for the language server to load & analyze a background-opened file before running **Organize Imports**. By default (`0`) the extension waits **as long as it takes**; the progress notification's cancel button always aborts. |

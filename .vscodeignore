@@ -3,6 +3,9 @@
 .idea/**
 src/**
 out/test/**
+out/e2e/**
+.vscode-test.mjs
+scripts/**
 **/*.map
 **/*.ts
 .gitignore

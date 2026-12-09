@@ -4,11 +4,14 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { parseNonStagedPorcelainZ, parsePorcelainZ, parseStagedPorcelainZ } from './core/git';
 import { isExcluded, matchesMasks, parseMasks } from './core/mask';
+import { CrashJournal, FileTxState, TxDocument, runFileTransaction } from './core/transaction';
 
 interface JobKind {
     format: boolean;
     organize: boolean;
 }
+
+type PresetScope = 'open' | 'changed' | 'staged' | 'nonStaged' | 'selectedTabs';
 
 interface DialogResult {
     organize: boolean;
@@ -21,6 +24,9 @@ interface DialogResult {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+    crashJournal = new CrashJournal(context.globalStorageUri.fsPath);
+    void recoverPendingBackups(crashJournal);
+
     context.subscriptions.push(
         // One shared output channel for the whole session (creating a new
         // channel on every failing run leaked channels that were never disposed).
@@ -28,6 +34,7 @@ export function activate(context: vscode.ExtensionContext): void {
             dispose: () => {
                 sessionChannel?.dispose();
                 sessionChannel = undefined;
+                crashJournal = undefined;
             },
         },
         vscode.commands.registerCommand(
@@ -41,12 +48,91 @@ export function activate(context: vscode.ExtensionContext): void {
                 runEntry({ format: false, organize: true }, uri, uris, false)
         ),
         vscode.commands.registerCommand(
+            'reformatAndOrganize.reformatAndOrganize',
+            (uri?: unknown, uris?: unknown) =>
+                runEntry({ format: true, organize: true }, uri, uris, false)
+        ),
+        vscode.commands.registerCommand(
             'reformatAndOrganize.reformatCodeFromTab',
             (uri?: unknown) => runEntry({ format: true, organize: false }, uri, undefined, true)
         ),
         vscode.commands.registerCommand(
             'reformatAndOrganize.organizeImportsFromTab',
             (uri?: unknown) => runEntry({ format: false, organize: true }, uri, undefined, true)
+        ),
+        vscode.commands.registerCommand(
+            'reformatAndOrganize.reformatAndOrganizeFromTab',
+            (uri?: unknown) => runEntry({ format: true, organize: true }, uri, undefined, true)
+        ),
+        // Direct one-shot commands (skip checkbox options dialog; optional file mask prompt)
+        vscode.commands.registerCommand('reformatAndOrganize.reformatOpenFiles', () =>
+            runEntry({ format: true, organize: false }, undefined, undefined, false, 'open')
+        ),
+        vscode.commands.registerCommand('reformatAndOrganize.organizeImportsOpenFiles', () =>
+            runEntry({ format: false, organize: true }, undefined, undefined, false, 'open')
+        ),
+        vscode.commands.registerCommand('reformatAndOrganize.reformatAndOrganizeOpenFiles', () =>
+            runEntry({ format: true, organize: true }, undefined, undefined, false, 'open')
+        ),
+        vscode.commands.registerCommand(
+            'reformatAndOrganize.reformatChangedFiles',
+            (uri?: unknown, uris?: unknown) =>
+                runEntry({ format: true, organize: false }, uri, uris, false, 'changed')
+        ),
+        vscode.commands.registerCommand(
+            'reformatAndOrganize.organizeImportsChangedFiles',
+            (uri?: unknown, uris?: unknown) =>
+                runEntry({ format: false, organize: true }, uri, uris, false, 'changed')
+        ),
+        vscode.commands.registerCommand(
+            'reformatAndOrganize.reformatAndOrganizeChangedFiles',
+            (uri?: unknown, uris?: unknown) =>
+                runEntry({ format: true, organize: true }, uri, uris, false, 'changed')
+        ),
+        vscode.commands.registerCommand(
+            'reformatAndOrganize.reformatStagedFiles',
+            (uri?: unknown, uris?: unknown) =>
+                runEntry({ format: true, organize: false }, uri, uris, false, 'staged')
+        ),
+        vscode.commands.registerCommand(
+            'reformatAndOrganize.organizeImportsStagedFiles',
+            (uri?: unknown, uris?: unknown) =>
+                runEntry({ format: false, organize: true }, uri, uris, false, 'staged')
+        ),
+        vscode.commands.registerCommand(
+            'reformatAndOrganize.reformatAndOrganizeStagedFiles',
+            (uri?: unknown, uris?: unknown) =>
+                runEntry({ format: true, organize: true }, uri, uris, false, 'staged')
+        ),
+        vscode.commands.registerCommand(
+            'reformatAndOrganize.reformatNonStagedFiles',
+            (uri?: unknown, uris?: unknown) =>
+                runEntry({ format: true, organize: false }, uri, uris, false, 'nonStaged')
+        ),
+        vscode.commands.registerCommand(
+            'reformatAndOrganize.organizeImportsNonStagedFiles',
+            (uri?: unknown, uris?: unknown) =>
+                runEntry({ format: false, organize: true }, uri, uris, false, 'nonStaged')
+        ),
+        vscode.commands.registerCommand(
+            'reformatAndOrganize.reformatAndOrganizeNonStagedFiles',
+            (uri?: unknown, uris?: unknown) =>
+                runEntry({ format: true, organize: true }, uri, uris, false, 'nonStaged')
+        ),
+        vscode.commands.registerCommand(
+            'reformatAndOrganize.reformatSelectedTabs',
+            (uri?: unknown) =>
+                runEntry({ format: true, organize: false }, uri, undefined, true, 'selectedTabs')
+        ),
+        vscode.commands.registerCommand(
+            'reformatAndOrganize.organizeImportsSelectedTabs',
+            (uri?: unknown) =>
+                runEntry({ format: false, organize: true }, uri, undefined, true, 'selectedTabs')
+        ),
+        vscode.commands.registerCommand(
+            'reformatAndOrganize.reformatAndOrganizeSelectedTabs',
+            (uri?: unknown) =>
+                runEntry({ format: true, organize: true }, uri, undefined, true, 'selectedTabs')
         )
     );
 }
@@ -56,6 +142,56 @@ export function deactivate(): void {}
 const delay = (ms: number): Promise<void> => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 let sessionChannel: vscode.OutputChannel | undefined;
+let crashJournal: CrashJournal | undefined;
+let isRunActive = false;
+
+const MAX_SAFE_FILE_BYTES = 5 * 1024 * 1024; // 5 MiB guard against OOM/slow streamed writes
+
+async function recoverPendingBackups(journal: CrashJournal): Promise<void> {
+    let pending;
+    try {
+        pending = await journal.listPendingBackups();
+    } catch {
+        // Never block extension activation if recovery storage cannot be read.
+        return;
+    }
+    if (pending.length === 0) return;
+
+    for (const entry of pending) {
+        const name = path.basename(entry.targetPath);
+        try {
+            const choice = await vscode.window.showWarningMessage(
+                `Reformat & Organize detected an interrupted save for "${name}" from a previous session. Restore original bytes?`,
+                'Restore Original',
+                'Discard Backup'
+            );
+            if (choice === 'Restore Original') {
+                await journal.restoreBackup(entry);
+                const openDoc = vscode.workspace.textDocuments.find(
+                    d =>
+                        d.uri.scheme === 'file' &&
+                        normalizeFsPath(d.uri.fsPath) === normalizeFsPath(entry.targetPath)
+                );
+                if (openDoc?.isDirty) {
+                    const reverted = await createTxDocument(openDoc).revertToDisk();
+                    if (!reverted) {
+                        void vscode.window.showWarningMessage(
+                            `Restored "${name}" on disk, but the open editor still has unsaved changes. Revert the editor to avoid overwriting it.`
+                        );
+                        continue;
+                    }
+                }
+                void vscode.window.showInformationMessage(`Restored "${name}" from backup.`);
+            } else if (choice === 'Discard Backup') {
+                await journal.commitBackup(entry);
+            }
+        } catch (e) {
+            void vscode.window.showErrorMessage(
+                `Failed to recover backup for "${name}": ${e instanceof Error ? e.message : String(e)}`
+            );
+        }
+    }
+}
 
 /** Lazily-created, session-wide output channel (disposed on extension unload). */
 function getSessionChannel(): vscode.OutputChannel {
@@ -122,16 +258,26 @@ async function runEntry(
     kind: JobKind,
     uri?: unknown,
     uris?: unknown,
-    fromEditorTab = false
+    fromEditorTab = false,
+    presetScope?: PresetScope
 ): Promise<void> {
+    if (isRunActive) {
+        void vscode.window.showInformationMessage(
+            'Reformat & Organize is already running. Wait for it to finish or cancel it first.'
+        );
+        return;
+    }
+    isRunActive = true;
     try {
-        await runEntryInner(kind, uri, uris, fromEditorTab);
+        await runEntryInner(kind, uri, uris, fromEditorTab, presetScope);
     } catch (e) {
         // A deleted target, an unreadable folder etc. used to bubble up as an
         // unhandled rejection; surface it as a normal error message instead.
         void vscode.window.showErrorMessage(
             `Reformat & Organize failed: ${e instanceof Error ? e.message : String(e)}`
         );
+    } finally {
+        isRunActive = false;
     }
 }
 
@@ -139,88 +285,160 @@ async function runEntryInner(
     kind: JobKind,
     uri?: unknown,
     uris?: unknown,
-    fromEditorTab = false
+    fromEditorTab = false,
+    presetScope?: PresetScope
 ): Promise<void> {
     const cfg = vscode.workspace.getConfiguration('reformatAndOrganize');
+    const showMaskPrompt = cfg.get<boolean>('showMaskPrompt', true);
 
     const hasExplicitArgs = uri !== undefined || uris !== undefined;
     const explicitMulti = extractUris(uris);
     const singleOrList = extractUris(uri);
     let targets: vscode.Uri[] = [];
 
-    if (explicitMulti.length > 0) {
-        targets = explicitMulti;
-    } else if (singleOrList.length > 1) {
-        targets = singleOrList;
-    } else if (singleOrList.length === 1) {
-        if (fromEditorTab) {
-            const selectedTabs = await getMultiSelectedEditorTabUris(singleOrList[0]);
-            targets = selectedTabs.length > 1 ? selectedTabs : singleOrList;
-        } else {
+    if (presetScope === 'open') {
+        targets = openDocumentUris();
+        if (targets.length === 0) {
+            void vscode.window.showInformationMessage('No open local files found in this window.');
+            return;
+        }
+    } else if (
+        presetScope === 'changed' ||
+        presetScope === 'staged' ||
+        presetScope === 'nonStaged'
+    ) {
+        if (explicitMulti.length > 0) {
+            targets = explicitMulti;
+        } else if (singleOrList.length > 0) {
             targets = singleOrList;
-        }
-    }
-
-    if (targets.length === 0 && hasExplicitArgs) {
-        void vscode.window.showWarningMessage(
-            'Reformat & Organize only supports local files and folders.'
-        );
-        return;
-    }
-
-    if (targets.length === 0 && vscode.window.activeTextEditor) {
-        const activeUri = vscode.window.activeTextEditor.document.uri;
-        if (activeUri.scheme === 'file') {
-            targets = [activeUri];
+        } else if (hasExplicitArgs) {
+            void vscode.window.showWarningMessage(
+                'Reformat & Organize only supports local files and folders.'
+            );
+            return;
         } else {
+            const folders = vscode.workspace.workspaceFolders?.filter(f => f.uri.scheme === 'file');
+            if (!folders || folders.length === 0) {
+                void vscode.window.showWarningMessage('Open a local folder first.');
+                return;
+            }
+            targets = folders.map(f => f.uri);
+        }
+    } else {
+        if (explicitMulti.length > 0) {
+            targets = explicitMulti;
+        } else if (singleOrList.length > 1) {
+            targets = singleOrList;
+        } else if (singleOrList.length === 1) {
+            if (fromEditorTab) {
+                const selectedTabs = await getMultiSelectedEditorTabUris(singleOrList[0]);
+                targets = selectedTabs.length > 1 ? selectedTabs : singleOrList;
+            } else {
+                targets = singleOrList;
+            }
+        }
+
+        if (targets.length === 0 && hasExplicitArgs) {
             void vscode.window.showWarningMessage(
-                'Reformat & Organize only supports saved local files and folders.'
+                'Reformat & Organize only supports local files and folders.'
             );
             return;
         }
-    }
-    if (targets.length === 0) {
-        const folders = vscode.workspace.workspaceFolders?.filter(f => f.uri.scheme === 'file');
-        if (!folders || folders.length === 0) {
-            void vscode.window.showWarningMessage(
-                'Open a local folder or right-click a file/folder in the Explorer first.'
-            );
-            return;
+
+        if (targets.length === 0 && vscode.window.activeTextEditor) {
+            const activeUri = vscode.window.activeTextEditor.document.uri;
+            if (activeUri.scheme === 'file') {
+                if (fromEditorTab) {
+                    const selectedTabs = await getMultiSelectedEditorTabUris(activeUri);
+                    targets = selectedTabs.length > 1 ? selectedTabs : [activeUri];
+                } else {
+                    targets = [activeUri];
+                }
+            } else {
+                void vscode.window.showWarningMessage(
+                    'Reformat & Organize only supports saved local files and folders.'
+                );
+                return;
+            }
         }
-        targets = [folders[0].uri];
+        if (targets.length === 0) {
+            if (presetScope === 'selectedTabs') {
+                void vscode.window.showWarningMessage(
+                    'Open or right-click one or more local editor tabs first.'
+                );
+                return;
+            }
+            const folders = vscode.workspace.workspaceFolders?.filter(f => f.uri.scheme === 'file');
+            if (!folders || folders.length === 0) {
+                void vscode.window.showWarningMessage(
+                    'Open a local folder or right-click a file/folder in the Explorer first.'
+                );
+                return;
+            }
+            targets = [folders[0].uri];
+        }
     }
 
     targets = deduplicateUris(targets);
 
-    const stats = await Promise.all(targets.map(target => vscode.workspace.fs.stat(target)));
-    const isSingleFile = targets.length === 1 && (stats[0].type & vscode.FileType.Directory) === 0;
+    let isSingleFile = false;
+    if (!presetScope && targets.length === 1) {
+        try {
+            const stat = await vscode.workspace.fs.stat(targets[0]);
+            isSingleFile = (stat.type & vscode.FileType.Directory) === 0;
+        } catch {
+            isSingleFile = false;
+        }
+    }
 
     const scopeName =
-        targets.length === 1
-            ? path.basename(targets[0].fsPath)
-            : `${targets.length} selected items`;
+        presetScope === 'open'
+            ? 'Open Files'
+            : presetScope === 'changed'
+              ? 'Changed Files (Git)'
+              : presetScope === 'staged'
+                ? 'Staged Files (Git)'
+                : presetScope === 'nonStaged'
+                  ? 'Non-Staged Files (Git)'
+                  : targets.length === 1
+                    ? path.basename(targets[0].fsPath)
+                    : `${targets.length} selected items`;
 
     let job: DialogResult = {
         format: kind.format,
         organize:
             kind.organize ||
-            (kind.format && cfg.get<boolean>('organizeImportsDuringFormat', false)),
-        changedOnly: false,
-        stagedOnly: false,
-        nonStagedOnly: false,
-        openOnly: false,
+            (!presetScope &&
+                kind.format &&
+                cfg.get<boolean>('organizeImportsDuringFormat', false)),
+        changedOnly: presetScope === 'changed',
+        stagedOnly: presetScope === 'staged',
+        nonStagedOnly: presetScope === 'nonStaged',
+        openOnly: presetScope === 'open',
         masks: parseMasks(cfg.get<string>('include', '')),
     };
 
-    // Import-only operations on a single file run immediately, like before.
-    const shouldShowDialog =
-        cfg.get<boolean>('showDialog', true) && !(!kind.format && isSingleFile);
-    if (shouldShowDialog) {
-        const fromDialog = await showScopeDialog(kind, scopeName, cfg);
-        if (!fromDialog) {
-            return;
+    if (presetScope) {
+        // Direct scope commands skip the checkbox QuickPick completely; they
+        // optionally prompt only for file masks when `showMaskPrompt` is enabled.
+        if (showMaskPrompt) {
+            const masks = await promptForFileMasks(scopeName, cfg);
+            if (masks === undefined) {
+                return;
+            }
+            job.masks = masks;
         }
-        job = fromDialog;
+    } else {
+        // Import-only operations on a single file run immediately, like before.
+        const shouldShowDialog =
+            cfg.get<boolean>('showDialog', true) && !(!kind.format && isSingleFile);
+        if (shouldShowDialog) {
+            const fromDialog = await showScopeDialog(kind, scopeName, cfg, showMaskPrompt);
+            if (!fromDialog) {
+                return;
+            }
+            job = fromDialog;
+        }
     }
 
     const excludes = cfg.get<string[]>('exclude', []);
@@ -253,10 +471,27 @@ async function runEntryInner(
  *  step 1 — checkboxes (Optimize imports / Only changed files / Only staged files / Only non-staged files / Only open files);
  *  step 2 — file mask input, like WebStorm's "Filters" scope.
  */
+async function promptForFileMasks(
+    scopeName: string,
+    cfg: vscode.WorkspaceConfiguration
+): Promise<string[] | undefined> {
+    const mask = await vscode.window.showInputBox({
+        title: `File mask(s) — ${scopeName}`,
+        prompt: 'Comma-separated masks like `*.ts, *.tsx`. Leave empty to include all files.',
+        value: cfg.get<string>('include', ''),
+        ignoreFocusOut: true,
+    });
+    if (mask === undefined) {
+        return undefined;
+    }
+    return parseMasks(mask);
+}
+
 async function showScopeDialog(
     kind: JobKind,
     scopeName: string,
-    cfg: vscode.WorkspaceConfiguration
+    cfg: vscode.WorkspaceConfiguration,
+    showMaskPrompt: boolean
 ): Promise<DialogResult | undefined> {
     const OPTIMIZE = '$(references) Optimize imports';
     const CHANGED = '$(git-branch) Only changed files';
@@ -265,7 +500,7 @@ async function showScopeDialog(
     const OPEN = '$(files) Only open files';
 
     const items: vscode.QuickPickItem[] = [];
-    if (kind.format) {
+    if (kind.format && !kind.organize) {
         items.push({
             label: OPTIMIZE,
             detail: "Also run Organize Imports on every file (WebStorm's checkbox in the Reformat Code dialog).",
@@ -293,8 +528,15 @@ async function showScopeDialog(
         picked: false,
     });
 
+    const dialogTitle =
+        kind.format && kind.organize
+            ? `Reformat & Organize: ${scopeName}`
+            : kind.format
+              ? `Reformat Code: ${scopeName}`
+              : `Organize Imports: ${scopeName}`;
+
     const picked = (await vscode.window.showQuickPick(items, {
-        title: kind.format ? `Reformat Code: ${scopeName}` : `Organize Imports: ${scopeName}`,
+        title: dialogTitle,
         placeHolder: 'Options — Space to toggle, Enter to continue, Esc to cancel',
         canPickMany: true,
         ignoreFocusOut: true,
@@ -303,14 +545,13 @@ async function showScopeDialog(
         return undefined;
     }
 
-    const mask = await vscode.window.showInputBox({
-        title: `File mask(s) — ${scopeName}`,
-        prompt: 'Comma-separated masks like `*.ts, *.tsx`. Leave empty to include all files.',
-        value: cfg.get<string>('include', ''),
-        ignoreFocusOut: true,
-    });
-    if (mask === undefined) {
-        return undefined;
+    let masks = parseMasks(cfg.get<string>('include', ''));
+    if (showMaskPrompt) {
+        const prompted = await promptForFileMasks(scopeName, cfg);
+        if (prompted === undefined) {
+            return undefined;
+        }
+        masks = prompted;
     }
 
     return {
@@ -320,7 +561,7 @@ async function showScopeDialog(
         stagedOnly: picked.some(p => p.label === STAGED),
         nonStagedOnly: picked.some(p => p.label === NON_STAGED),
         openOnly: picked.some(p => p.label === OPEN),
-        masks: parseMasks(mask),
+        masks,
     };
 }
 
@@ -335,7 +576,13 @@ async function collectFiles(
 ): Promise<vscode.Uri[]> {
     const byPath = new Map<string, vscode.Uri>();
     for (const target of targets) {
-        const stat = await vscode.workspace.fs.stat(target);
+        let stat: vscode.FileStat;
+        try {
+            stat = await vscode.workspace.fs.stat(target);
+        } catch {
+            // Skip tabs or targets whose backing file was deleted on disk.
+            continue;
+        }
         if (stat.type & vscode.FileType.Directory) {
             const excludeGlob = excludes.length > 0 ? `{${excludes.join(',')}}` : undefined;
             const found = await vscode.workspace.findFiles(
@@ -396,25 +643,29 @@ async function collectFiles(
  * shows, i.e. what a user perceives as "open", so it is the single source of
  * truth for this filter.
  */
-function openDocumentPaths(): Set<string> {
-    const paths = new Set<string>();
+function openDocumentUris(): vscode.Uri[] {
+    const uris: vscode.Uri[] = [];
 
     for (const group of vscode.window.tabGroups.all) {
         for (const tab of group.tabs) {
             const input = tab.input;
             if (input instanceof vscode.TabInputText) {
                 if (input.uri.scheme === 'file') {
-                    paths.add(normalizeFsPath(input.uri.fsPath));
+                    uris.push(input.uri);
                 }
             } else if (input instanceof vscode.TabInputTextDiff) {
                 // Diff editors show two versions; the "current" one is `modified`.
                 if (input.modified.scheme === 'file') {
-                    paths.add(normalizeFsPath(input.modified.fsPath));
+                    uris.push(input.modified);
                 }
             }
         }
     }
-    return paths;
+    return deduplicateUris(uris);
+}
+
+function openDocumentPaths(): Set<string> {
+    return new Set(openDocumentUris().map(u => normalizeFsPath(u.fsPath)));
 }
 
 function normalizeFsPath(p: string): string {
@@ -646,6 +897,10 @@ async function processFiles(
                 const rel = vscode.workspace.asRelativePath(file, false);
                 progress.report({ message: rel, increment: 100 / files.length });
                 try {
+                    const precheckError = await precheckFile(file, saveAfterEdit);
+                    if (precheckError) {
+                        throw new Error(precheckError);
+                    }
                     // openTextDocument loads the file in the BACKGROUND — no editor
                     // tab is opened and nothing flashes on screen.
                     const doc = await vscode.workspace.openTextDocument(file);
@@ -653,40 +908,23 @@ async function processFiles(
                         cancelled = true;
                         break;
                     }
-                    let completed = true;
-                    let cleanupPreviewTab: (() => Promise<void>) | undefined;
-                    try {
-                        if (job.organize) {
-                            cleanupPreviewTab = await organizeImports(
-                                doc,
-                                organizeTimeoutMs,
-                                token
-                            );
-                            if (token.isCancellationRequested) {
-                                completed = false;
-                            }
-                        }
-                        if (job.format && !token.isCancellationRequested) {
-                            await formatDocument(doc);
-                        } else if (job.format) {
-                            completed = false;
-                        }
-                        if (saveAfterEdit && doc.isDirty) {
-                            const saved = await doc.save();
-                            if (!saved) {
-                                throw new Error('Failed to save document.');
-                            }
-                        }
-                    } finally {
-                        await cleanupPreviewTab?.();
-                    }
-                    if (completed) {
-                        processed++;
-                    }
-                    if (token.isCancellationRequested) {
+
+                    const txDoc = createTxDocument(doc);
+                    const outcome = await runFileTransaction(txDoc, {
+                        organize: job.organize,
+                        format: job.format,
+                        saveAfterEdit,
+                        journal: crashJournal,
+                        isCancelled: () => token.isCancellationRequested,
+                        runOrganize: tx => organizeImports(doc, organizeTimeoutMs, token, tx),
+                        runFormat: tx => formatDocument(doc, token, tx),
+                    });
+
+                    if (outcome === 'cancelled') {
                         cancelled = true;
                         break;
                     }
+                    processed++;
                 } catch (e) {
                     errors.push(`${rel}: ${e instanceof Error ? e.message : String(e)}`);
                 }
@@ -712,10 +950,13 @@ async function processFiles(
 async function organizeImports(
     doc: vscode.TextDocument,
     organizeTimeoutMs: number,
-    token: vscode.CancellationToken
+    token: vscode.CancellationToken,
+    tx: FileTxState
 ): Promise<(() => Promise<void>) | undefined> {
     return withLanguageServerRetries(doc, organizeTimeoutMs, token, async () =>
-        (await runSourceAction(doc, 'source.organizeImports')) === 'applied' ? 'applied' : 'retry'
+        (await runSourceAction(doc, 'source.organizeImports', token, tx)) === 'applied'
+            ? 'applied'
+            : 'retry'
     );
 }
 
@@ -870,16 +1111,149 @@ async function closeCleanOpenedTab(
     }
 }
 
+async function precheckFile(
+    file: vscode.Uri,
+    requireWritable: boolean
+): Promise<string | undefined> {
+    const stat = await vscode.workspace.fs.stat(file);
+    if (stat.size > MAX_SAFE_FILE_BYTES) {
+        return `Skipped: file is too large (${(stat.size / (1024 * 1024)).toFixed(1)} MB > 5 MB limit).`;
+    }
+    // Check OS read-only permissions before opening/mutating when saving to disk.
+    // If the file is already open and dirty in VS Code, we never auto-save it anyway.
+    const existingDoc = vscode.workspace.textDocuments.find(
+        d => normalizeFsPath(d.uri.fsPath) === normalizeFsPath(file.fsPath)
+    );
+    if (requireWritable && !existingDoc?.isDirty) {
+        try {
+            await fs.access(file.fsPath, fs.constants.W_OK);
+        } catch {
+            return 'Skipped: file is read-only on disk.';
+        }
+    }
+    return undefined;
+}
+
+function createTxDocument(doc: vscode.TextDocument): TxDocument {
+    return {
+        fsPath: doc.uri.fsPath,
+        get isDirty() {
+            return doc.isDirty;
+        },
+        get version() {
+            return doc.version;
+        },
+        getText: () => doc.getText(),
+        applySnapshot: async (snapshotText: string): Promise<boolean> => {
+            const lastLine = doc.lineAt(Math.max(0, doc.lineCount - 1));
+            const fullRange = new vscode.Range(new vscode.Position(0, 0), lastLine.range.end);
+            const revertEdit = new vscode.WorkspaceEdit();
+            revertEdit.replace(doc.uri, fullRange, snapshotText);
+            return vscode.workspace.applyEdit(revertEdit);
+        },
+        revertToDisk: async (): Promise<boolean> => {
+            if (!doc.isDirty) {
+                return true;
+            }
+            const previousEditor = vscode.window.activeTextEditor;
+            const targetUri = doc.uri.toString();
+            const preExistingCountByColumn = new Map<vscode.ViewColumn, number>();
+            for (const group of vscode.window.tabGroups.all) {
+                let count = 0;
+                for (const tab of group.tabs) {
+                    if (
+                        tab.input instanceof vscode.TabInputText &&
+                        tab.input.uri.toString() === targetUri
+                    ) {
+                        count++;
+                    }
+                }
+                if (count > 0) {
+                    preExistingCountByColumn.set(group.viewColumn, count);
+                }
+            }
+            try {
+                const editor = await vscode.window.showTextDocument(doc, {
+                    preview: true,
+                    preserveFocus: false,
+                    viewColumn: previousEditor?.viewColumn ?? vscode.ViewColumn.Active,
+                });
+                const openedColumn = editor.viewColumn;
+                const preExistingCount =
+                    openedColumn !== undefined
+                        ? (preExistingCountByColumn.get(openedColumn) ?? 0)
+                        : 0;
+                await vscode.commands.executeCommand('workbench.action.files.revert');
+                if (!doc.isDirty) {
+                    await closeCleanOpenedTab(doc, openedColumn, preExistingCount);
+                }
+                if (
+                    previousEditor &&
+                    previousEditor.document.uri.toString() !== editor.document.uri.toString()
+                ) {
+                    await vscode.window.showTextDocument(previousEditor.document, {
+                        viewColumn: previousEditor.viewColumn,
+                        preserveFocus: false,
+                    });
+                }
+                return !doc.isDirty;
+            } catch {
+                return false;
+            }
+        },
+        save: async (): Promise<boolean> => doc.save(),
+    };
+}
+
+/**
+ * Extract only text edits targeting `targetUri` into a fresh text-only WorkspaceEdit.
+ * Returns `undefined` if any text edit targets another resource. Rebuilding the edit
+ * guarantees hidden file operations (`createFile`/`deleteFile`/`renameFile`) or
+ * notebook edits on the provider's WorkspaceEdit can never be executed.
+ */
+function buildSingleFileTextEdit(
+    edit: vscode.WorkspaceEdit,
+    targetUri: vscode.Uri
+): vscode.WorkspaceEdit | undefined {
+    const targetNorm = normalizeFsPath(targetUri.fsPath);
+    const collected: vscode.TextEdit[] = [];
+    for (const [uri, textEdits] of edit.entries()) {
+        if (uri.scheme !== 'file' || normalizeFsPath(uri.fsPath) !== targetNorm) {
+            return undefined;
+        }
+        collected.push(...textEdits);
+    }
+    const safeEdit = new vscode.WorkspaceEdit();
+    if (collected.length > 0) {
+        safeEdit.set(targetUri, collected);
+    }
+    return safeEdit;
+}
+
 /** Apply the first available source action of `kind` to the whole document. */
 async function runSourceAction(
     doc: vscode.TextDocument,
-    kind: string
+    kind: string,
+    token: vscode.CancellationToken,
+    tx: FileTxState
 ): Promise<'applied' | 'none'> {
+    const versionBeforeProvider = doc.version;
+    if (versionBeforeProvider !== tx.expectedVersion) {
+        tx.externalMutationDetected = true;
+        throw new Error('Document was modified concurrently before organizing imports.');
+    }
     const lastLine = doc.lineAt(Math.max(0, doc.lineCount - 1));
     const fullRange = new vscode.Range(new vscode.Position(0, 0), lastLine.range.end);
     const actions = await vscode.commands.executeCommand<
         Array<vscode.CodeAction | vscode.Command> | undefined
     >('vscode.executeCodeActionProvider', doc.uri, fullRange, kind, 10);
+    if (token.isCancellationRequested) {
+        return 'none';
+    }
+    if (doc.version !== versionBeforeProvider) {
+        tx.externalMutationDetected = true;
+        throw new Error('Document was modified concurrently while organizing imports.');
+    }
     const action = (actions ?? []).find(a => {
         if (!a) return false;
         if ('disabled' in a && a.disabled) return false;
@@ -887,31 +1261,79 @@ async function runSourceAction(
         return Boolean(('edit' in a && a.edit) || a.command);
     });
     if (!action) return 'none'; // language has no such source action — not an error
-    await applyCodeAction(action);
+    await applyCodeAction(doc, action, tx);
     return 'applied';
 }
 
-async function applyCodeAction(action: vscode.CodeAction | vscode.Command): Promise<void> {
-    if (typeof action.command === 'string') {
-        await vscode.commands.executeCommand(action.command, ...(action.arguments ?? []));
+function isCommand(action: vscode.CodeAction | vscode.Command): action is vscode.Command {
+    return typeof action.command === 'string';
+}
+
+async function applyCodeAction(
+    doc: vscode.TextDocument,
+    action: vscode.CodeAction | vscode.Command,
+    tx: FileTxState
+): Promise<void> {
+    if (isCommand(action)) {
+        const versionBefore = doc.version;
+        try {
+            await vscode.commands.executeCommand(action.command, ...(action.arguments ?? []));
+        } finally {
+            if (doc.version !== versionBefore) {
+                tx.ownMutationOccurred = true;
+                tx.expectedVersion = doc.version;
+            }
+        }
         return;
     }
     if (action.edit) {
-        const applied = await vscode.workspace.applyEdit(action.edit);
-        if (!applied) {
-            throw new Error('Failed to apply code action edits.');
+        const safeEdit = buildSingleFileTextEdit(action.edit, doc.uri);
+        if (!safeEdit) {
+            throw new Error('Refused code action edit targeting files outside the current document.');
+        }
+        if (safeEdit.size > 0) {
+            const versionBefore = doc.version;
+            const applied = await vscode.workspace.applyEdit(safeEdit);
+            if (!applied) {
+                throw new Error('Failed to apply code action edits.');
+            }
+            if (doc.version > versionBefore + 1) {
+                tx.externalMutationDetected = true;
+                throw new Error('Document was modified concurrently while applying code action edits.');
+            }
+            if (doc.version !== versionBefore) {
+                tx.ownMutationOccurred = true;
+                tx.expectedVersion = doc.version;
+            }
         }
     }
     if (action.command) {
-        await vscode.commands.executeCommand(
-            action.command.command,
-            ...(action.command.arguments ?? [])
-        );
+        const versionBefore = doc.version;
+        try {
+            await vscode.commands.executeCommand(
+                action.command.command,
+                ...(action.command.arguments ?? [])
+            );
+        } finally {
+            if (doc.version !== versionBefore) {
+                tx.ownMutationOccurred = true;
+                tx.expectedVersion = doc.version;
+            }
+        }
     }
 }
 
 /** Format a document in the background using its registered formatter. */
-async function formatDocument(doc: vscode.TextDocument): Promise<void> {
+async function formatDocument(
+    doc: vscode.TextDocument,
+    token: vscode.CancellationToken,
+    tx: FileTxState
+): Promise<void> {
+    const versionBeforeProvider = doc.version;
+    if (versionBeforeProvider !== tx.expectedVersion) {
+        tx.externalMutationDetected = true;
+        throw new Error('Document was modified concurrently before formatting.');
+    }
     const editorCfg = vscode.workspace.getConfiguration('editor', doc);
     const edits = await vscode.commands.executeCommand<vscode.TextEdit[] | undefined>(
         'vscode.executeFormatDocumentProvider',
@@ -921,12 +1343,28 @@ async function formatDocument(doc: vscode.TextDocument): Promise<void> {
             insertSpaces: editorCfg.get<boolean>('insertSpaces', true),
         }
     );
+    if (token.isCancellationRequested) {
+        return;
+    }
+    if (doc.version !== versionBeforeProvider) {
+        tx.externalMutationDetected = true;
+        throw new Error('Document was modified concurrently during formatting.');
+    }
     if (edits && edits.length > 0) {
         const we = new vscode.WorkspaceEdit();
         we.set(doc.uri, edits);
+        const versionBeforeApply = doc.version;
         const applied = await vscode.workspace.applyEdit(we);
         if (!applied) {
             throw new Error('Failed to apply formatting edits.');
+        }
+        if (doc.version > versionBeforeApply + 1) {
+            tx.externalMutationDetected = true;
+            throw new Error('Document was modified concurrently while applying formatting edits.');
+        }
+        if (doc.version !== versionBeforeApply) {
+            tx.ownMutationOccurred = true;
+            tx.expectedVersion = doc.version;
         }
     }
 }

@@ -33,6 +33,11 @@
                 "category": "Reformat & Organize"
             },
             {
+                "command": "reformatAndOrganize.reformatAndOrganize",
+                "title": "✨ Reformat & Organize…",
+                "category": "Reformat & Organize"
+            },
+            {
                 "command": "reformatAndOrganize.reformatCodeFromTab",
                 "title": "📐 Reformat Code…",
                 "category": "Reformat & Organize"
@@ -40,6 +45,86 @@
             {
                 "command": "reformatAndOrganize.organizeImportsFromTab",
                 "title": "🧹 Organize Imports…",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.reformatAndOrganizeFromTab",
+                "title": "✨ Reformat & Organize…",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.reformatOpenFiles",
+                "title": "📐 Reformat Open Files",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.organizeImportsOpenFiles",
+                "title": "🧹 Organize Imports: Open Files",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.reformatAndOrganizeOpenFiles",
+                "title": "✨ Reformat & Organize: Open Files",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.reformatChangedFiles",
+                "title": "📐 Reformat Changed Files (Git)",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.organizeImportsChangedFiles",
+                "title": "🧹 Organize Imports: Changed Files (Git)",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.reformatAndOrganizeChangedFiles",
+                "title": "✨ Reformat & Organize: Changed Files (Git)",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.reformatStagedFiles",
+                "title": "📐 Reformat Staged Files (Git)",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.organizeImportsStagedFiles",
+                "title": "🧹 Organize Imports: Staged Files (Git)",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.reformatAndOrganizeStagedFiles",
+                "title": "✨ Reformat & Organize: Staged Files (Git)",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.reformatNonStagedFiles",
+                "title": "📐 Reformat Non-Staged Files (Git)",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.organizeImportsNonStagedFiles",
+                "title": "🧹 Organize Imports: Non-Staged Files (Git)",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.reformatAndOrganizeNonStagedFiles",
+                "title": "✨ Reformat & Organize: Non-Staged Files (Git)",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.reformatSelectedTabs",
+                "title": "📐 Reformat Selected Tabs",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.organizeImportsSelectedTabs",
+                "title": "🧹 Organize Imports: Selected Tabs",
+                "category": "Reformat & Organize"
+            },
+            {
+                "command": "reformatAndOrganize.reformatAndOrganizeSelectedTabs",
+                "title": "✨ Reformat & Organize: Selected Tabs",
                 "category": "Reformat & Organize"
             }
         ],
@@ -51,6 +136,10 @@
                 },
                 {
                     "command": "reformatAndOrganize.organizeImportsFromTab",
+                    "when": "false"
+                },
+                {
+                    "command": "reformatAndOrganize.reformatAndOrganizeFromTab",
                     "when": "false"
                 }
             ],
@@ -64,6 +153,11 @@
                     "command": "reformatAndOrganize.organizeImports",
                     "when": "resourceScheme == file",
                     "group": "7_modification@101"
+                },
+                {
+                    "command": "reformatAndOrganize.reformatAndOrganize",
+                    "when": "resourceScheme == file",
+                    "group": "7_modification@102"
                 }
             ],
             "editor/context": [
@@ -76,6 +170,11 @@
                     "command": "reformatAndOrganize.organizeImports",
                     "when": "resourceScheme == file",
                     "group": "1_modification@101"
+                },
+                {
+                    "command": "reformatAndOrganize.reformatAndOrganize",
+                    "when": "resourceScheme == file",
+                    "group": "1_modification@102"
                 }
             ],
             "editor/title/context": [
@@ -88,6 +187,11 @@
                     "command": "reformatAndOrganize.organizeImportsFromTab",
                     "when": "resourceScheme == file",
                     "group": "1_modification@101"
+                },
+                {
+                    "command": "reformatAndOrganize.reformatAndOrganizeFromTab",
+                    "when": "resourceScheme == file",
+                    "group": "1_modification@102"
                 }
             ]
         },
@@ -136,6 +240,11 @@
                     "default": 0,
                     "minimum": 0,
                     "markdownDescription": "Maximum time in **milliseconds** to wait for the language server (tsserver) to load and analyze a background-opened file before running **Organize Imports** on it.\n\nBy default (`0`) the extension waits **as long as it takes** — the moment the server produces usable code actions, processing continues, no matter how big the project is.\n\nSet a positive value to cap the wait per file (useful if some files are outside any TypeScript project and would otherwise wait forever); the progress notification's cancel button always aborts the wait."
+                },
+                "reformatAndOrganize.showMaskPrompt": {
+                    "type": "boolean",
+                    "default": true,
+                    "markdownDescription": "Show the **File mask(s)** input prompt before running direct scope commands (Open Files, Changed/Staged/Non-Staged Files, Selected Tabs) and after the options dialog. Disable this to run immediately using `#reformatAndOrganize.include#` without any mask prompt."
                 }
             }
         }
@@ -150,13 +259,20 @@
     "scripts": {
         "build": "tsc -p ./",
         "package": "npm run build && vsce package",
-        "checktype": "tsc --noEmit",
-        "test": "tsc -p ./ && node --test out/test"
+        "typecheck": "bun check --skipLibCheck",
+        "test": "tsc -p ./ && node scripts/run-unit-tests.mjs",
+        "test:e2e": "tsc -p ./ && vscode-test",
+        "test:all": "npm test && npm run test:e2e"
     },
     "devDependencies": {
+        "@types/mocha": "^10.0.10",
         "@types/node": "^24.x",
+        "@types/sinon": "^21.0.0",
         "@types/vscode": "1.85.0",
+        "@vscode/test-cli": "^0.0.12",
+        "@vscode/test-electron": "^3.1.0",
         "@vscode/vsce": "^3.x",
+        "sinon": "^21.0.0",
         "typescript": "^5.x"
     },
     "keywords": [
