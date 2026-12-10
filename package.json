@@ -2,7 +2,7 @@
     "name": "reformat-and-organize",
     "displayName": "Reformat & Organize",
     "description": "Organize imports and format files from the VS Code Explorer. Reformat code for files, folders, multi-selections, Git changed files, or open files in the background.",
-    "version": "1.4.0",
+    "version": "1.4.1",
     "publisher": "SeyMi",
     "license": "MIT",
     "engines": {
